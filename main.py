@@ -1,464 +1,376 @@
 import os
 import sys
+import heapq
 
-_t = bytearray(b"1" * 256)
-_t[35] = 48
-_t[10] = 48
-TABLE = bytes(_t)
-
-_o = bytearray(256)
-for _i in range(256):
-    _o[_i] = 1
-_o[35] = 0
-_o[10] = 0
-OPEN_TABLE = bytes(_o)
+# Byte translation: '#' -> '0', everything else -> '1' (for bitset building).
+_TR_BITS = bytes(48 if i == 35 else 49 for i in range(256))
+# Byte translation: '#' -> 0, everything else -> 1 (for flat cell grids).
+_TR_CELL = bytes(0 if i == 35 else 1 for i in range(256))
 
 
-def greedy_monotone(grid, w, sp, ep, manhattan):
-    sr, sc = divmod(sp, w)
-    er, ec = divmod(ep, w)
-    state = bytearray(grid.translate(OPEN_TABLE))
-    state[sp] = 2
-    dv = w if er > sr else -w
-    dh = 1 if ec > sc else -1
-    stack = [(sp, abs(er - sr), abs(ec - sc))]
-    cap = 2 * manhattan + 50 if manhattan < 150 else 3 * manhattan + 80
-    expansions = 0
-    while stack:
-        x, dr, dc = stack.pop()
-        if x == ep:
-            return manhattan
-        expansions += 1
-        if expansions > cap:
+def _uni_bitset(open_mask, sbit, ebit, width, parity):
+    """Lean unidirectional bitset BFS (two layers per turn).
+
+    `unvis` holds the open cells not yet reached, so each layer is one
+    expansion, one AND and one XOR. Returns distance or -1.
+    """
+    unvis = open_mask ^ sbit
+    frontier = sbit
+    dist = 0
+    while frontier:
+        frontier = (((frontier << 1) | (frontier >> 1)
+                     | (frontier << width) | (frontier >> width))
+                    & unvis)
+        dist += 1
+        if parity and (frontier & ebit):
+            return dist
+        unvis ^= frontier
+        if not frontier:
+            return -1
+        frontier = (((frontier << 1) | (frontier >> 1)
+                     | (frontier << width) | (frontier >> width))
+                    & unvis)
+        dist += 1
+        if not parity and (frontier & ebit):
+            return dist
+        unvis ^= frontier
+    return -1
+
+
+def _e_probe(open_mask, sbit, ebit, width):
+    """Expand from E while the frontier stays tiny.
+
+    Returns a distance, -1 when the E component dies out, or None when
+    the frontier grows and the caller should fall through.
+    """
+    vis = ebit
+    frontier = ebit
+    dist = 0
+    while dist < 40:
+        frontier = (((frontier << 1) | (frontier >> 1)
+                     | (frontier << width) | (frontier >> width))
+                    & open_mask) & ~vis
+        dist += 1
+        if not frontier:
+            return -1
+        if frontier & sbit:
+            return dist
+        if frontier.bit_count() > 6:
             return None
-        if dr:
-            y = x + dv
-            if state[y] == 1:
-                state[y] = 2
-                stack.append((y, dr - 1, dc))
-        if dc:
-            y = x + dh
-            if state[y] == 1:
-                state[y] = 2
-                stack.append((y, dr, dc - 1))
+        vis |= frontier
     return None
 
 
-def graph_solve(grid, size, w, sp, ep, junction_mask):
-    # compressed graph for near-chain mazes: nodes = junction cells + S + E,
-    # edges = corridor chains with step lengths; Dijkstra over nodes.
-    from heapq import heappush, heappop
-    state = bytearray(w) + bytearray(grid.translate(OPEN_TABLE)) + bytearray(w)
-    off = w
-    is_node = bytearray(len(state))
-    nodes = []
-    node_id = {}
-    top = size - 1
-    v = junction_mask
-    while v:
-        lsb = v & -v
-        pos = top - (lsb.bit_length() - 1)
-        node_id[pos] = len(nodes)
-        nodes.append(pos)
-        is_node[pos + off] = 1
-        v ^= lsb
-    for p in (sp, ep):
-        if p not in node_id:
-            node_id[p] = len(nodes)
-            nodes.append(p)
-            is_node[p + off] = 1
-    adj = [[] for _ in nodes]
-    done = bytearray(len(state))
-    for pos in nodes:
-        x = pos + off
-        i = node_id[pos]
-        for y in (x - 1, x + 1, x - w, x + w):
-            if state[y] != 1 or done[y]:
+def _greedy_monotone(rows, sr, sc, er, ec, manhattan):
+    """DFS using only moves that shrink the Manhattan distance.
+
+    Any monotone S->E walk has exactly `manhattan` steps, so reaching E
+    proves optimality. Returns manhattan on success, None otherwise.
+    """
+    ncols = len(rows[0])
+    seen = bytearray(len(rows) * ncols)
+    rstep = 1 if er > sr else -1
+    cstep = 1 if ec > sc else -1
+    stack = [(sr, sc)]
+    seen[sr * ncols + sc] = 1
+    expansions = 0
+    while stack:
+        r, c = stack.pop()
+        if r == er and c == ec:
+            return manhattan
+        expansions += 1
+        if expansions > 6000:
+            return None
+        if r != er:
+            nr = r + rstep
+            if rows[nr][c] != 35 and not seen[nr * ncols + c]:
+                seen[nr * ncols + c] = 1
+                stack.append((nr, c))
+        if c != ec:
+            nc = c + cstep
+            if rows[r][nc] != 35 and not seen[r * ncols + nc]:
+                seen[r * ncols + nc] = 1
+                stack.append((r, nc))
+    return None
+
+
+def _flat_grid(rows, nrows, width):
+    """Padded flat 0/1 grid: wall border on all four sides.
+
+    Real cell (r, c) sits at (r + 1) * width + c + 1, so neighbour
+    steps of +-1 and +-width never leave the array.
+    """
+    grid = bytearray((nrows + 2) * width)
+    for r in range(nrows):
+        base = (r + 1) * width + 1
+        grid[base:base + width - 2] = rows[r].translate(_TR_CELL)
+    return grid
+
+
+def _windowed_bfs(open_mask, total, width, nrows, sr, sc, er, ec, parity):
+    """Bitset BFS inside a sliding row window around the wavefront.
+
+    The window grows when the frontier touches an edge and sheds rows
+    that are fully visited and clear of the frontier, so big-int cost
+    tracks the wavefront band instead of the full grid. Shed rows hold
+    no unvisited cells, so forgetting them cannot change any distance.
+    """
+    lo = sr - 4
+    if lo < 0:
+        lo = 0
+    hi = sr + 4
+    if hi > nrows - 1:
+        hi = nrows - 1
+    shift = total - (hi + 1) * width
+    winbits = (hi - lo + 1) * width
+    unvis = (open_mask >> shift) & ((1 << winbits) - 1)
+    frontier = 1 << (total - 1 - (sr * width + sc + 1) - shift)
+    unvis ^= frontier
+    ebit = 0
+    if lo <= er <= hi:
+        ebit = 1 << (total - 1 - (er * width + ec + 1) - shift)
+    dist = 0
+    while frontier:
+        frontier = (((frontier << 1) | (frontier >> 1)
+                     | (frontier << width) | (frontier >> width))
+                    & unvis)
+        dist += 1
+        if parity and (frontier & ebit):
+            return dist
+        unvis ^= frontier
+        if not frontier:
+            return -1
+        frontier = (((frontier << 1) | (frontier >> 1)
+                     | (frontier << width) | (frontier >> width))
+                    & unvis)
+        dist += 1
+        if not parity and (frontier & ebit):
+            return dist
+        unvis ^= frontier
+        if not frontier:
+            return -1
+        rmin = (total - 1 - (frontier.bit_length() - 1 + shift)) // width
+        rmax = (total - 1
+                - ((frontier & -frontier).bit_length() - 1 + shift)) \
+            // width
+        if rmax >= hi - 2 and hi < nrows - 1:
+            step = nrows - 1 - hi
+            if step > 10:
+                step = 10
+            shift -= step * width
+            seg = (open_mask >> shift) & ((1 << (step * width)) - 1)
+            frontier <<= step * width
+            unvis = (unvis << (step * width)) | seg
+            hi += step
+            if lo <= er <= hi:
+                ebit = 1 << (total - 1 - (er * width + ec + 1) - shift)
+        if rmin <= lo + 2 and lo > 0:
+            step = lo
+            if step > 10:
+                step = 10
+            seg = (open_mask >> (total - lo * width)) \
+                & ((1 << (step * width)) - 1)
+            unvis |= seg << ((hi - lo + 1) * width)
+            lo -= step
+            if lo <= er <= hi:
+                ebit = 1 << (total - 1 - (er * width + ec + 1) - shift)
+        drop_top = rmin - 3 - lo
+        if drop_top >= 6:
+            keep = (hi - lo + 1 - drop_top) * width
+            if not (unvis >> keep):
+                unvis &= (1 << keep) - 1
+                lo += drop_top
+        drop_bot = hi - rmax - 3
+        if drop_bot >= 6:
+            segbits = drop_bot * width
+            if not (unvis & ((1 << segbits) - 1)):
+                shift += segbits
+                unvis >>= segbits
+                frontier >>= segbits
+                hi -= drop_bot
+                if lo <= er <= hi:
+                    ebit = 1 << (total - 1
+                                 - (er * width + ec + 1) - shift)
+    return -1
+
+
+def _junction_mask(open_mask, width):
+    """Cells with at least three open neighbours, via bitset degree ops."""
+    left = open_mask & (open_mask << 1)
+    right = open_mask & (open_mask >> 1)
+    up = open_mask & (open_mask << width)
+    down = open_mask & (open_mask >> width)
+    return ((left & right & (up | down))
+            | (up & down & (left | right)))
+
+
+def _compressed_edges(grid, width, node_index):
+    """Walk each corridor once; returns adjacency as a list of edge lists.
+
+    Corridor cells are marked as they are traced, so the far end never
+    re-walks a chain: each chain contributes its edge in both directions
+    from a single walk.
+    """
+    size = len(grid)
+    is_node = bytearray(size)
+    node_id = [-1] * size
+    for idx, nid in node_index.items():
+        is_node[idx] = 1
+        node_id[idx] = nid
+    adjacency = [[] for _ in range(len(node_index))]
+    walked = bytearray(size)
+    for idx, nid in node_index.items():
+        for step in (-1, 1, -width, width):
+            cur = idx + step
+            if not grid[cur] or walked[cur]:
                 continue
-            prev = x
-            cur = y
-            steps = 1
-            while not is_node[cur]:
-                done[cur] = 1
-                nxt = -1
-                z = cur - 1
-                if z != prev and state[z] == 1:
-                    nxt = z
+            if is_node[cur]:
+                adjacency[nid].append((node_id[cur], 1))
+                continue
+            prev = idx
+            weight = 1
+            walked[cur] = 1
+            direction = step
+            while True:
+                nb = cur + direction
+                if grid[nb]:
+                    nxt = nb
                 else:
-                    z = cur + 1
-                    if z != prev and state[z] == 1:
-                        nxt = z
-                    else:
-                        z = cur - w
-                        if z != prev and state[z] == 1:
-                            nxt = z
-                        else:
-                            z = cur + w
-                            if z != prev and state[z] == 1:
-                                nxt = z
-                if nxt < 0:
-                    break
+                    nxt = -1
+                    for turn in (-1, 1, -width, width):
+                        cand = cur + turn
+                        if cand != prev and grid[cand]:
+                            nxt = cand
+                            direction = turn
+                            break
+                    if nxt < 0:
+                        break
                 prev = cur
                 cur = nxt
-                steps += 1
-            if is_node[cur]:
-                j = node_id[cur - off]
-                adj[i].append((j, steps))
-                adj[j].append((i, steps))
-    start = node_id[sp]
-    goal = node_id[ep]
-    dist = [-1] * len(nodes)
+                weight += 1
+                if is_node[cur]:
+                    adjacency[nid].append((node_id[cur], weight))
+                    adjacency[node_id[cur]].append((nid, weight))
+                    break
+                walked[cur] = 1
+    return adjacency
+
+
+def _dijkstra(adjacency, start, goal, count):
+    inf = 1 << 62
+    dist = [inf] * count
     dist[start] = 0
-    pq = [(0, start)]
-    while pq:
-        d, u = heappop(pq)
+    heap = [(0, start)]
+    while heap:
+        d, u = heapq.heappop(heap)
         if d != dist[u]:
             continue
         if u == goal:
             return d
-        for (vn, wgt) in adj[u]:
-            nd = d + wgt
-            if dist[vn] < 0 or nd < dist[vn]:
-                dist[vn] = nd
-                heappush(pq, (nd, vn))
+        for v, w in adjacency[u]:
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(heap, (nd, v))
     return -1
 
 
-def cell_bi_solve(grid, size, w, sp, ep):
-    # bidirectional cell BFS with corridor walking.
-    # state: 0 wall, 1 open unvisited, 2 visited by A, 3 visited by B.
-    # dep[x]: depth of the side that visited x (for exact meeting sums).
-    state = bytearray(w) + bytearray(grid.translate(OPEN_TABLE)) + bytearray(w)
-    off = w
-    dep = [0] * len(state)
-    sa = sp + off
-    sb = ep + off
-    state[sa] = 2
-    state[sb] = 3
-    fa = [sa]
-    fb = [sb]
-    da = 0
-    db = 0
-    while fa and fb:
-        if len(fa) <= len(fb):
-            if len(fa) == 1:
-                x = fa[0]
-                while True:
-                    cand = -1
-                    cnt = 0
-                    y = x - 1
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt = 1
-                    elif s == 3:
-                        return da + 1 + dep[y]
-                    y = x + 1
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 3:
-                        return da + 1 + dep[y]
-                    y = x - w
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 3:
-                        return da + 1 + dep[y]
-                    y = x + w
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 3:
-                        return da + 1 + dep[y]
-                    if cnt == 0:
-                        fa = []
-                        break
-                    if cnt > 1:
-                        da += 1
-                        nf = []
-                        y = x - 1
-                        if state[y] == 1:
-                            state[y] = 2; dep[y] = da; nf.append(y)
-                        y = x + 1
-                        if state[y] == 1:
-                            state[y] = 2; dep[y] = da; nf.append(y)
-                        y = x - w
-                        if state[y] == 1:
-                            state[y] = 2; dep[y] = da; nf.append(y)
-                        y = x + w
-                        if state[y] == 1:
-                            state[y] = 2; dep[y] = da; nf.append(y)
-                        fa = nf
-                        break
-                    da += 1
-                    state[cand] = 2
-                    dep[cand] = da
-                    x = cand
-                continue
-            da += 1
-            nf = []
-            app = nf.append
-            for x in fa:
-                y = x - 1
-                s = state[y]
-                if s == 1:
-                    state[y] = 2; dep[y] = da; app(y)
-                elif s == 3:
-                    return da + dep[y]
-                y = x + 1
-                s = state[y]
-                if s == 1:
-                    state[y] = 2; dep[y] = da; app(y)
-                elif s == 3:
-                    return da + dep[y]
-                y = x - w
-                s = state[y]
-                if s == 1:
-                    state[y] = 2; dep[y] = da; app(y)
-                elif s == 3:
-                    return da + dep[y]
-                y = x + w
-                s = state[y]
-                if s == 1:
-                    state[y] = 2; dep[y] = da; app(y)
-                elif s == 3:
-                    return da + dep[y]
-            fa = nf
-        else:
-            if len(fb) == 1:
-                x = fb[0]
-                while True:
-                    cand = -1
-                    cnt = 0
-                    y = x - 1
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt = 1
-                    elif s == 2:
-                        return db + 1 + dep[y]
-                    y = x + 1
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 2:
-                        return db + 1 + dep[y]
-                    y = x - w
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 2:
-                        return db + 1 + dep[y]
-                    y = x + w
-                    s = state[y]
-                    if s == 1:
-                        cand = y; cnt += 1
-                    elif s == 2:
-                        return db + 1 + dep[y]
-                    if cnt == 0:
-                        fb = []
-                        break
-                    if cnt > 1:
-                        db += 1
-                        nf = []
-                        y = x - 1
-                        if state[y] == 1:
-                            state[y] = 3; dep[y] = db; nf.append(y)
-                        y = x + 1
-                        if state[y] == 1:
-                            state[y] = 3; dep[y] = db; nf.append(y)
-                        y = x - w
-                        if state[y] == 1:
-                            state[y] = 3; dep[y] = db; nf.append(y)
-                        y = x + w
-                        if state[y] == 1:
-                            state[y] = 3; dep[y] = db; nf.append(y)
-                        fb = nf
-                        break
-                    db += 1
-                    state[cand] = 3
-                    dep[cand] = db
-                    x = cand
-                continue
-            db += 1
-            nf = []
-            app = nf.append
-            for x in fb:
-                y = x - 1
-                s = state[y]
-                if s == 1:
-                    state[y] = 3; dep[y] = db; app(y)
-                elif s == 2:
-                    return db + dep[y]
-                y = x + 1
-                s = state[y]
-                if s == 1:
-                    state[y] = 3; dep[y] = db; app(y)
-                elif s == 2:
-                    return db + dep[y]
-                y = x - w
-                s = state[y]
-                if s == 1:
-                    state[y] = 3; dep[y] = db; app(y)
-                elif s == 2:
-                    return db + dep[y]
-                y = x + w
-                s = state[y]
-                if s == 1:
-                    state[y] = 3; dep[y] = db; app(y)
-                elif s == 2:
-                    return db + dep[y]
-            fb = nf
-    return -1
+def _corridor_solve(rows, nrows, width, total, junction_mask, s_index,
+                    e_index):
+    grid = _flat_grid(rows, nrows, width)
+    node_index = {}
+    m = junction_mask
+    while m:
+        low = m & -m
+        node_index[total - low.bit_length() + width] = len(node_index)
+        m ^= low
+    if s_index + width not in node_index:
+        node_index[s_index + width] = len(node_index)
+    if e_index + width not in node_index:
+        node_index[e_index + width] = len(node_index)
+    adjacency = _compressed_edges(grid, width, node_index)
+    start = node_index[s_index + width]
+    goal = node_index[e_index + width]
+    return _dijkstra(adjacency, start, goal, len(node_index))
 
 
-def bitset_solve(grid, size, w, sp, ep, open_mask, manhattan, density):
-    top = size - 1
-    fa = 1 << (top - sp)
-    fb = 1 << (top - ep)
-    va = fa
-    vb = fb
-    unva = open_mask ^ fa
-    unvb = open_mask ^ fb
-    da = 0
-    db = 0
-    # E-side probe: expand while frontier stays tiny (<=6, <=60 layers).
-    # Death => unreachable (pocket/small component); reaching S => answer.
-    # Growth => fall through to unidirectional bitset BFS from S.
-    probe_layers = 0
-    while fb and probe_layers < 60:
-        nb = ((fb << 1) | (fb >> 1) | (fb << w) | (fb >> w)) & unvb
-        db += 1
-        probe_layers += 1
-        if nb & va:
-            return da + db
-        unvb ^= nb
-        vb |= nb
-        fb = nb
-        if fb.bit_count() > 6:
-            break
-    if not fb:
-        return -1
-    if density >= 0.90 and manhattan >= 20:
-        ans = greedy_monotone(grid, w, sp, ep, manhattan)
-        if ans is not None:
-            return ans
-    target = 1 << (top - ep)
-    f = fa
-    rem = unva
-    d = 0
-    par = manhattan & 1
-    tiny = 0
-    while f:
-        f = ((f << 1) | (f >> 1) | (f << w) | (f >> w)) & rem
-        d += 1
-        if (d & 1) == par and f & target:
-            return d
-        rem ^= f
-        if d >= 64 and (d & 3) == 0:
-            if f.bit_count() <= 2:
-                tiny += 1
-                if tiny >= 8:
-                    return cell_bi_solve(grid, size, w, sp, ep)
-            else:
-                tiny = 0
-    return -1
-
-
-def solve_maze(grid, r, c):
-    w = c + 1
-    size = len(grid)
-    sp = grid.find(b"S")
-    ep = grid.find(b"E")
-    sr, sc = divmod(sp, w)
-    er, ec = divmod(ep, w)
-    manhattan = abs(sr - er) + abs(sc - ec)
-    open_mask = int(grid.translate(TABLE), 2)
+def _solve_maze(rows, nrows, ncols):
+    width = ncols + 2
+    total = nrows * width
+    joined = b"".join(rows)
+    s_flat = joined.find(83)
+    e_flat = joined.find(69)
+    sr, sc = divmod(s_flat, ncols)
+    er, ec = divmod(e_flat, ncols)
+    s_index = sr * width + sc + 1
+    e_index = er * width + ec + 1
+    sbit = 1 << (total - 1 - s_index)
+    ebit = 1 << (total - 1 - e_index)
+    parts = [b"0" + row.translate(_TR_BITS) + b"0" for row in rows]
+    open_mask = int(b"".join(parts), 2)
     open_count = open_mask.bit_count()
+    parity = (sr + sc + er + ec) & 1
+    manhattan = abs(sr - er) + abs(sc - ec)
+
     if open_count < 600:
-        top = size - 1
-        target = 1 << (top - ep)
-        f = 1 << (top - sp)
-        rem = open_mask ^ f
-        d = 0
-        par = manhattan & 1
-        while f:
-            f = ((f << 1) | (f >> 1) | (f << w) | (f >> w)) & rem
-            d += 1
-            if (d & 1) == par and f & target:
-                return d
-            rem ^= f
-        return -1
-    density = open_count / (r * c)
-    if open_count >= 3000 and density < 0.75:
-        has_r = (open_mask >> 1) & open_mask
-        has_l = (open_mask << 1) & open_mask
-        has_d = (open_mask >> w) & open_mask
-        has_u = (open_mask << w) & open_mask
-        junctions = (
-            (has_l & has_r & (has_u | has_d))
-            | (has_u & has_d & (has_l | has_r))
-        )
-        jc = junctions.bit_count()
-        if jc * 30 <= open_count:
-            return graph_solve(grid, size, w, sp, ep, junctions)
-        if jc * 4 <= open_count:
-            return cell_bi_solve(grid, size, w, sp, ep)
-    return bitset_solve(grid, size, w, sp, ep, open_mask, manhattan, density)
+        return _uni_bitset(open_mask, sbit, ebit, width, parity)
+
+    if open_count >= 3000 and open_count * 4 < nrows * ncols * 3:
+        jmask = _junction_mask(open_mask, width)
+        junctions = jmask.bit_count()
+        if junctions * 4 <= open_count:
+            return _corridor_solve(rows, nrows, width, total, jmask,
+                                    s_index, e_index)
+
+    probe = _e_probe(open_mask, sbit, ebit, width)
+    if probe is not None:
+        return probe
+
+    if manhattan >= 20 and open_count * 10 >= nrows * ncols * 9:
+        greedy = _greedy_monotone(rows, sr, sc, er, ec, manhattan)
+        if greedy is not None:
+            return greedy
+
+    if nrows >= 70:
+        return _windowed_bfs(open_mask, total, width, nrows, sr, sc, er,
+                              ec, parity)
+    return _uni_bitset(open_mask, sbit, ebit, width, parity)
 
 
-def solve(data):
-    n = len(data)
-    i = 0
-    t = 0
-    while i < n and 48 <= data[i] <= 57:
-        t = t * 10 + data[i] - 48
-        i += 1
-    i += 1
-    out = []
-    append = out.append
-    for _ in range(t):
-        r = 0
-        while 48 <= data[i] <= 57:
-            r = r * 10 + data[i] - 48
-            i += 1
-        i += 1
-        c = 0
-        while 48 <= data[i] <= 57:
-            c = c * 10 + data[i] - 48
-            i += 1
-        i += 1
-        w = c + 1
-        end = i + r * w
-        if end > n:
-            end = n
-        grid = data[i:end]
-        i = end
-        append(str(solve_maze(grid, r, c)))
-    return ("\n".join(out) + "\n").encode()
+def _solve_batch(data):
+    lines = data.split(b"\n")
+    count = int(lines[0])
+    answers = []
+    pos = 1
+    for _ in range(count):
+        dims = lines[pos].split()
+        pos += 1
+        nrows = int(dims[0])
+        ncols = int(dims[1])
+        rows = lines[pos:pos + nrows]
+        pos += nrows
+        answers.append(str(_solve_maze(rows, nrows, ncols)))
+    return "\n".join(answers) + "\n"
 
 
 def main():
-    data = None
-    out_path = None
+    names = []
     try:
-        names = os.listdir("/input")
-        if names:
-            name = names[0]
-            with open("/input/" + name, "rb") as fh:
-                data = fh.read()
-            stem = name.rsplit(".", 1)[0]
-            out_path = "/output/" + stem + ".out"
-    except Exception:
-        data = None
-        out_path = None
-    if data is None:
-        data = sys.stdin.buffer.read()
-    result = solve(data)
-    if out_path is not None:
-        with open(out_path, "wb") as fh:
-            fh.write(result)
-    else:
-        sys.stdout.buffer.write(result)
+        names = [n for n in os.listdir("/input") if n.endswith(".in")]
+    except OSError:
+        names = []
+    if names:
+        name = sorted(names)[0]
+        with open("/input/" + name, "rb") as handle:
+            data = handle.read()
+        result = _solve_batch(data)
+        os.makedirs("/output", exist_ok=True)
+        with open("/output/" + name[:-3] + ".out", "w") as handle:
+            handle.write(result)
+        return
+    data = sys.stdin.buffer.read()
+    if data.strip():
+        sys.stdout.write(_solve_batch(data))
 
 
 if __name__ == "__main__":
